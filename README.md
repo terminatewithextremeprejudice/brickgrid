@@ -1,4 +1,4 @@
-# brickgrid-raycast
+# brickgrid
 
 Implementation of the voxel hierarchy from "Real-time Ray tracing and Editing of Large Voxel Scenes" by (Thijs van Wingerden, Utrecht University, 2015).
 
