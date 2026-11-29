@@ -3,27 +3,36 @@
  * brickgrid hierarchy (brickgrid.c). The sphere is filled as solid voxels
  * in a BrickGrid chunk; every pixel ray is traced through the L0 top grid ->
  * L1 brickgrid -> L2 brickmap DDA chain (bg_trace) and the first solid voxel
- * is shaded (Lambert, entry-face normal) and drawn. No reflections yet.
+ * is shaded (Lambert, entry-face normal) and drawn.
  */
 #include <raylib.h>
 #include <math.h>
 #include "brickgrid.h"
 
-#define WIN_W 800
-#define WIN_H 450
+#define WIN_W 840
+#define WIN_H 680
 #define WIN_TITLE "brickgrid"
 
-/* scene layout — the chunk occupies world [0,S]^3, so chunk-local == world.
- * y is up. The sphere is centered on the chunk center; the camera orbits
- * that center (initial view: in front on -z looking down +z), framing the
- * sphere on screen.                                                      */
-#define S     48      /* chunk side in voxels (must be divisible by BG_BM=8)  */
-#define SPH_C 23.5f   /* sphere center (chunk center, on a voxel center)     */
-#define SPH_R 18.0f   /* sphere radius in voxels                             */
-#define CAM_D 42.0f   /* camera distance from the sphere center              */
+/* scene layout — the chunk occupies world [0,W]x[0,H]x[0,D], so chunk-local
+ * == world. y is up. Two scenes are defined: the DNA double helix (active,
+ * bg_generate_spiral in a 16x128x16 chunk) and the solid sphere (kept:
+ * build_sphere + build_palette, 48^3 chunk). The camera orbits the scene
+ * center, wheel zooms.                                                    */
+#define SPIRAL_W 16   /* helix chunk dims — bg_generate_spiral is composed  */
+#define SPIRAL_H 128  
+#define SPIRAL_D 16
+#define SPIR_C   8.0f /* helix column axis, x and z (chunk center)          */
+#define CAM_D0 100.0f /* default orbit radius: frames the 128-voxel helix   */
+#define CAM_MIN 70.0f /* zoom clamp: outside the chunk in every direction   */
+#define CAM_MAX 300.0f
+#define S     48      /* (sphere scene) chunk side, divisible by BG_BM=8    */
+#define SPH_C 23.5f   /* (sphere scene) sphere center, on a voxel center    */
+#define SPH_R 18.0f   /* (sphere scene) sphere radius in voxels             */
+#define CAM_D 42.0f   /* (sphere scene) camera distance from sphere center  */
 
-/* a warm 32-step vertical ramp — the 4bpp banding the thesis uses          */
-static void
+/* a warm 32-step vertical ramp.
+ * (sphere-scene palette; the helix builds its own in bg_generate_spiral) */
+static void __attribute__((unused))
 build_palette (BrickGrid *g)
 {
 	for (int i = 0; i < 32; i++) {
@@ -34,8 +43,9 @@ build_palette (BrickGrid *g)
 	}
 }
 
-/* fill a sphere of radius SPH_R centered on the chunk center as solid voxels */
-static void
+/* fill a sphere of radius SPH_R centered on the chunk center as solid voxels.
+ * Kept for the alternative 48^3 sphere scene; the helix is the default.   */
+static void __attribute__((unused))
 build_sphere (BrickGrid *g)
 {
 	for (int z = 0; z < S; z++)
@@ -97,27 +107,29 @@ main (void)
 	InitWindow (WIN_W, WIN_H, WIN_TITLE);
 	SetTargetFPS (60);
 
-	/* build the voxel scene once */
-	BrickGrid *g = bg_create ((const int [3]) { S, S, S });
+	/* build the voxel scene once: the DNA double helix in its 16x128x16
+	 * chunk. bg_generate_spiral composes strands + rungs + base disc,
+	 * builds the banded palette, and unloads every brickmap — the first
+	 * frames render LODs while bg_stream_frame "uploads" 4 brickmaps per
+	 * frame (the §3.2.1 feedback loop). The alternative sphere scene:
+	 * bg_create({S,S,S}); build_palette(g); build_sphere(g);
+	 * bg_recompute_lod(g);                                            */
+	BrickGrid *g = bg_create ((const int [3]) { SPIRAL_W, SPIRAL_H, SPIRAL_D });
 	if (!g)
 		return 1;
-	build_palette (g);
-	build_sphere (g);
-	bg_recompute_lod (g);
-	/* every cell starts loaded (flags==0), so bg_trace descends to L2 voxels */
+	bg_generate_spiral (g);
 
 	Image img = GenImageColor (WIN_W, WIN_H, BLACK);
 	Texture2D tex = LoadTextureFromImage (img);
 	SetTextureFilter (tex, TEXTURE_FILTER_POINT);
 
-	/* orbit camera: yaw/pitch around the sphere center, wheel zoom.
-	 * Initial yaw of PI reproduces the original head-on view (camera on
-	 * -z looking +z), so the first frame is identical to before. Pitch
-	 * is clamped away from the poles so the up vector stays defined,
-	 * and zoom is clamped outside the chunk (half-diagonal ~41.6).      */
-	float yaw = 3.14159265358979323846f;
+	/* orbit camera: yaw/pitch around the helix column midpoint, wheel zoom.
+	 * Pitch is clamped away from the poles so the up vector stays defined,
+	 * and zoom is clamped outside the 16x128x16 chunk (half-diagonal 65). */
+	float yaw = 0.0f;
 	float pitch = 0.0f;
-	float dist = CAM_D;
+	float dist = CAM_D0;
+	float center[3] = { SPIR_C, (float) SPIRAL_H / 2.0f, SPIR_C };
 	float fov = 0.9f;    /* half-height of the frustum at z = 1 */
 
 	while (!WindowShouldClose ()) {
@@ -130,19 +142,19 @@ main (void)
 			if (pitch < -1.45f) pitch = -1.45f;
 		}
 		dist += GetMouseWheelMoveV ().y * 2.0f;
-		if (dist < 42.0f) dist = 42.0f;
-		if (dist > 140.0f) dist = 140.0f;
+		if (dist < CAM_MIN) dist = CAM_MIN;
+		if (dist > CAM_MAX) dist = CAM_MAX;
 
 		/* camera basis for this frame: position on the orbit sphere, then
-		 * an orthonormal fwd/right/upv frame aimed at the center. right
-		 * and upv follow the original screen convention (+x right, +y up
-		 * when looking down +z), so the initial view is unchanged.        */
+		 * an orthonormal fwd/right/upv frame aimed at the center. Screen
+		 * right is +x and screen up is +y when looking down +z, matching
+		 * the original head-on convention.                               */
 		float cp = cosf (pitch), sp = sinf (pitch);
 		float sy = sinf (yaw),   cy = cosf (yaw);
-		float cam[3] = { SPH_C + dist * cp * sy,
-		                 SPH_C + dist * sp,
-		                 SPH_C + dist * cp * cy };
-		float fwd[3] = { SPH_C - cam[0], SPH_C - cam[1], SPH_C - cam[2] };
+		float cam[3] = { center[0] + dist * cp * sy,
+		                 center[1] + dist * sp,
+		                 center[2] + dist * cp * cy };
+		float fwd[3] = { center[0] - cam[0], center[1] - cam[1], center[2] - cam[2] };
 		{
 			float il = 1.0f / vlen (fwd);
 			fwd[0] *= il; fwd[1] *= il; fwd[2] *= il;
@@ -160,6 +172,7 @@ main (void)
 		ClearBackground (SKYBLUE);
 
 		bg_reset_stats (g);
+		bg_stream_frame (g);    /* §3.2.1: "upload" up to 4 brickmaps this frame */
 		unsigned char *px = (unsigned char *) img.data;
 		for (int y = 0; y < WIN_H; y++) {
 			for (int x = 0; x < WIN_W; x++) {
@@ -177,19 +190,26 @@ main (void)
 				Color c;
 				RayHit h;
 				if (bg_trace (g, o, d, &h)) {
-					/* shade from the entry face, blended toward the true
-					 * radial direction so the sphere reads as round while
-					 * the silhouette stays blocky                        */
+					/* shade from the entry face, blended toward the helix tube
+					 * normal so the strands read as round while the silhouette
+					 * stays blocky. The strands wrap the column axis (SPIR_C,
+					 * *, SPIR_C), so the tube normal is the horizontal radial
+					 * from that axis. Rungs can sit on the axis itself, where
+					 * the radial degenerates — fall back to the plain face.   */
 					float fn[3], rn[3], n[3];
 					face_normal (h.face, fn);
-					rn[0] = (h.voxel[0] + 0.5f) - SPH_C;
-					rn[1] = (h.voxel[1] + 0.5f) - SPH_C;
-					rn[2] = (h.voxel[2] + 0.5f) - SPH_C;
-					float ir = 1.0f / vlen (rn);
-					rn[0] *= ir; rn[1] *= ir; rn[2] *= ir;
-					n[0] = fn[0] * 0.25f + rn[0] * 0.75f;
-					n[1] = fn[1] * 0.25f + rn[1] * 0.75f;
-					n[2] = fn[2] * 0.25f + rn[2] * 0.75f;
+					rn[0] = (h.voxel[0] + 0.5f) - SPIR_C;
+					rn[1] = 0.0f;
+					rn[2] = (h.voxel[2] + 0.5f) - SPIR_C;
+					if (vlen (rn) < 0.5f) {
+						n[0] = fn[0]; n[1] = fn[1]; n[2] = fn[2];
+					} else {
+						float ir = 1.0f / vlen (rn);
+						rn[0] *= ir; rn[2] *= ir;
+						n[0] = fn[0] * 0.25f + rn[0] * 0.75f;
+						n[1] = fn[1] * 0.25f;
+						n[2] = fn[2] * 0.25f + rn[2] * 0.75f;
+					}
 					float inl = 1.0f / vlen (n);
 					n[0] *= inl; n[1] *= inl; n[2] *= inl;
 
