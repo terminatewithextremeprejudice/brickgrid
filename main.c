@@ -13,6 +13,8 @@
  */
 #include <raylib.h>
 #include <math.h>
+#include <stdlib.h>
+#include <string.h>
 #include "brickgrid.h"
 
 #define WIN_W 840
@@ -125,6 +127,19 @@ main (void)
 		return 1;
 	bg_generate_spiral (g);
 
+	/* visible-voxel accounting, shown as an overlay:
+	 *   total_solid — "how many voxels are there": the solid voxels in the
+	 *                 scene (constant for the life of the chunk)
+	 *   rendered    — "how many are being rendered": the DISTINCT solid
+	 *                 voxels this frame's rays actually resolved to, i.e.
+	 *                 the visible surface from the current camera angle
+	 *                 (interior voxels are solid but occluded, so they are
+	 *                 never counted). A per-frame seen[] bitmap over the
+	 *                 chunk gives O(1) dedupe.                         */
+	int  nvox        = bg_voxel_count (g);        /* 16*128*16 voxel slots   */
+	int  total_solid = bg_count_solid (g);        /* solid voxels in scene   */
+	unsigned char *seen = (unsigned char *) calloc ((size_t) nvox, 1);
+
 	Image img = GenImageColor (WIN_W, WIN_H, BLACK);
 	Texture2D tex = LoadTextureFromImage (img);
 	SetTextureFilter (tex, TEXTURE_FILTER_POINT);
@@ -196,6 +211,8 @@ main (void)
 
 		bg_reset_stats (g);
 		bg_stream_frame (g);    /* §3.2.1: "upload" up to 4 brickmaps this frame */
+		int rendered = 0;       /* distinct solid voxels resolved this frame    */
+		memset (seen, 0, (size_t) nvox);
 		unsigned char *px = (unsigned char *) img.data;
 		for (int y = 0; y < WIN_H; y++) {
 			for (int x = 0; x < WIN_W; x++) {
@@ -213,6 +230,17 @@ main (void)
 				Color c;
 				RayHit h;
 				if (bg_trace (g, o, d, &h)) {
+					/* mark this ray's resolved voxel in the per-frame seen[]
+					 * bitmap so each visible voxel counts once (a face seen by
+					 * 1000 pixels is still 1 voxel). h.voxel is the true voxel
+					 * for full-detail hits; for a still-unloaded (LOD) brickmap
+					 * it is that brickmap's center voxel — a single stand-in.   */
+					int idx = h.voxel[0] + g->dims[0] * (h.voxel[1] + g->dims[1] * h.voxel[2]);
+					if (idx >= 0 && idx < nvox && !seen[idx]) {
+						seen[idx] = 1;
+						rendered++;
+					}
+
 					/* shade from the entry face, blended toward the helix tube
 					 * normal so the strands read as round while the silhouette
 					 * stays blocky. The strands wrap the column axis (SPIR_C,
@@ -302,12 +330,15 @@ main (void)
 		bg_stats (g, stats, sizeof stats);
 		DrawText (stats, 10, 34, 14, SKYBLUE);
 		DrawText ("drag: orbit    wheel: zoom    d: debug bounds", 10, 52, 14, RAYWHITE);
+		DrawText (TextFormat ("voxels %d | rendered %d", total_solid, rendered),
+		          10, 76, 14, LIME);
 		EndDrawing ();
 	}
 
 	bg_free (g);
 	UnloadTexture (tex);
 	UnloadImage (img);
+	free (seen);
 	if (rtx.id)
 		UnloadRenderTexture (rtx);
 	CloseWindow ();
