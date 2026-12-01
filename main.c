@@ -4,6 +4,12 @@
  * in a BrickGrid chunk; every pixel ray is traced through the L0 top grid ->
  * L1 brickgrid -> L2 brickmap DDA chain (bg_trace) and the first solid voxel
  * is shaded (Lambert, entry-face normal) and drawn.
+ *
+ * D toggles a DEBUG state: a GPU post-pass renders the hierarchy bounds on
+ * top of the traced frame — one wireframe cube per brickgrid slot (L1, red,
+ * empty slots included) and an inset wireframe cube per brickmap (L2,
+ * green). Drawn with raylib 3D primitives into a render texture; no
+ * raycasting involved.
  */
 #include <raylib.h>
 #include <math.h>
@@ -23,7 +29,7 @@
 #define SPIRAL_D 16
 #define SPIR_C   8.0f /* helix column axis, x and z (chunk center)          */
 #define CAM_D0 100.0f /* default orbit radius: frames the 128-voxel helix   */
-#define CAM_MIN 70.0f /* zoom clamp: outside the chunk in every direction   */
+#define CAM_MIN 3.0f  /* inner zoom clamp: inside the helix, between strands */
 #define CAM_MAX 300.0f
 #define S     48      /* (sphere scene) chunk side, divisible by BG_BM=8    */
 #define SPH_C 23.5f   /* (sphere scene) sphere center, on a voxel center    */
@@ -123,9 +129,16 @@ main (void)
 	Texture2D tex = LoadTextureFromImage (img);
 	SetTextureFilter (tex, TEXTURE_FILTER_POINT);
 
+	/* DEBUG state (D key): the bounds overlay renders into a render
+	 * texture on top of the traced frame. Created lazily on first
+	 * enable — an unused debug mode costs nothing.                   */
+	bool debug = false;
+	RenderTexture2D rtx = { 0 };
+
 	/* orbit camera: yaw/pitch around the helix column midpoint, wheel zoom.
 	 * Pitch is clamped away from the poles so the up vector stays defined,
-	 * and zoom is clamped outside the 16x128x16 chunk (half-diagonal 65). */
+	 * and zoom is clamped to [CAM_MIN, CAM_MAX] — the software tracer has
+	 * no near plane, so going inside the chunk is fine.              */
 	float yaw = 0.0f;
 	float pitch = 0.0f;
 	float dist = CAM_D0;
@@ -141,9 +154,19 @@ main (void)
 			if (pitch >  1.45f) pitch =  1.45f;
 			if (pitch < -1.45f) pitch = -1.45f;
 		}
-		dist += GetMouseWheelMoveV ().y * 2.0f;
+		/* proportional step: ~10% of the current distance per notch —
+		 * stays fine when you're deep inside the helix, snappy far out */
+		dist += GetMouseWheelMoveV ().y * dist * 0.1f;
 		if (dist < CAM_MIN) dist = CAM_MIN;
 		if (dist > CAM_MAX) dist = CAM_MAX;
+
+		/* d: toggle DEBUG state — brickgrid + brickmap bounds overlay */
+		if (IsKeyPressed (KEY_D)) {
+			debug = !debug;
+			if (debug && rtx.id == 0)
+				rtx = LoadRenderTexture (WIN_W, WIN_H);
+			TraceLog (LOG_INFO, "DEBUG %s", debug ? "ON" : "OFF");
+		}
 
 		/* camera basis for this frame: position on the orbit sphere, then
 		 * an orthonormal fwd/right/upv frame aimed at the center. Screen
@@ -228,6 +251,46 @@ main (void)
 		}
 
 		UpdateTexture (tex, img.data);
+
+		/* DEBUG state: a post-pass on the GPU that draws the hierarchy
+		 * bounds on top of the traced frame — no raycasting, just
+		 * primitive draws into a render texture with the same camera.
+		 * L1: one wireframe cube per brickgrid slot, red (empty slots
+		 * included). L2: one inset wireframe cube per brickmap, green
+		 * (it nests inside its red slot, so both read at once).      */
+		if (debug && rtx.id) {
+			Camera c3d = {
+				(Vector3) { cam[0], cam[1], cam[2] },
+				(Vector3) { upv[0], upv[1], upv[2] },
+				(Vector3) { center[0], center[1], center[2] },
+				2.0f * atanf (fov) * (180.0f / 3.14159265f), /* == tracer's vfov */
+				CAMERA_PERSPECTIVE
+			};
+			BeginMode3D (c3d);
+			BeginTextureMode (rtx);
+			ClearBackground ((Color) { 0, 0, 0, 0 });  /* transparent: only lines draw */
+			{
+				const float INSET = 0.3f;              /* green sits inside its red slot */
+				int n = bg_cell_count (g);
+				for (int i = 0; i < n; i++) {
+					float p[3];
+					bool has_bm;
+					bg_cell_bounds (g, i, p, &has_bm);
+					DrawCubeWiresV ((Vector3) { p[0], p[1], p[2] },
+					                (Vector3) { (float) BG_BM, (float) BG_BM, (float) BG_BM },
+					                RED);
+					if (has_bm) {
+						float s = (float) BG_BM - 2.0f * INSET;
+						DrawCubeWiresV ((Vector3) { p[0] + INSET, p[1] + INSET, p[2] + INSET },
+						                (Vector3) { s, s, s },
+						                GREEN);
+					}
+				}
+			}
+			EndTextureMode ();
+			EndMode3D ();
+		}
+
 		BeginMode2D ((Camera2D) { (Vector2) { 0, 0 }, (Vector2) { 0, 0 }, 0.0f, 1.0f });
 		DrawTextureRec (tex, (Rectangle) { 0, 0, (float) WIN_W, (float) WIN_H },
 		                (Vector2) { 0, 0 }, WHITE);
@@ -238,13 +301,15 @@ main (void)
 		char stats[128];
 		bg_stats (g, stats, sizeof stats);
 		DrawText (stats, 10, 34, 14, SKYBLUE);
-		DrawText ("drag: orbit    wheel: zoom", 10, 52, 14, RAYWHITE);
+		DrawText ("drag: orbit    wheel: zoom    d: debug bounds", 10, 52, 14, RAYWHITE);
 		EndDrawing ();
 	}
 
 	bg_free (g);
 	UnloadTexture (tex);
 	UnloadImage (img);
+	if (rtx.id)
+		UnloadRenderTexture (rtx);
 	CloseWindow ();
 	return 0;
 }

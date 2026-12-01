@@ -757,3 +757,26 @@ bg_voxel_count (const BrickGrid *g)
 {
     return g->dims[0] * g->dims[1] * g->dims[2];
 }
+
+/* ================================================================== */
+/* debug overlay: L1/L2 bounds for the wireframe pass                */
+/* ================================================================== */
+
+int
+bg_cell_count (const BrickGrid *g)
+{
+    return ncells(g);
+}
+
+void
+bg_cell_bounds (const BrickGrid *g, int i, float pos[3], bool *has_brickmap)
+{
+    int ix = i % g->bm_grid[0];
+    int iy = (i / g->bm_grid[0]) % g->bm_grid[1];
+    int iz = i / (g->bm_grid[0] * g->bm_grid[1]);
+    pos[0] = (float)(ix * BG_BM);
+    pos[1] = (float)(iy * BG_BM);
+    pos[2] = (float)(iz * BG_BM);
+    if (has_brickmap)
+        *has_brickmap = g->cells[i].bm >= 0;
+}

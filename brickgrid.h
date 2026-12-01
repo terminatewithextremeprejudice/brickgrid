@@ -120,4 +120,12 @@ int      bg_brickmaps_loaded(const BrickGrid *g);        /* minus unloaded    */
 void     bg_to_rgba(const BrickGrid *g, uint8_t *out);
 int      bg_voxel_count(const BrickGrid *g);             /* dims[0]*1*2        */
 
+/* debug overlay: L1/L2 bounds for a wireframe pass on the GPU.
+ * bg_cell_bounds gives the world-space box of brickgrid slot i (x
+ * fastest; one BG_BM edge per axis) and whether a brickmap sits in
+ * it — empty slots still have a bounds box, that's the point.       */
+int  bg_cell_count (const BrickGrid *g);
+void bg_cell_bounds (const BrickGrid *g, int i, float pos[3],
+                     bool *has_brickmap);
+
 #endif /* BRICKGRID_H */
